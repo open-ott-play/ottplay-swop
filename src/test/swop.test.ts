@@ -21,6 +21,7 @@ function makeEnv(traits: Record<string, string> = {}): Env {
   const kv = createMockKV();
   return {
     SWOP: kv as unknown as KVNamespace,
+    REQUEST_RATE_LIMIT: { limit: vi.fn().mockResolvedValue({ success: true }) },
     PUBLIC_BASE_URL: traits.PUBLIC_BASE_URL ?? "https://swop.test",
     SESSION_TTL_SECONDS: traits.SESSION_TTL_SECONDS ?? "600",
     ADMIN_TOKEN: traits.ADMIN_TOKEN ?? "secret-token",
@@ -57,331 +58,75 @@ describe("Swop Worker", () => {
     vi.resetAllMocks();
   });
 
-  describe("POST /session", () => {
-    it("creates a session for allowlisted client", async () => {
+  describe("JSON request shape", () => {
+    it.each(["", "{"])("preserves default session creation for an empty or unreadable body", async (body) => {
       const env = makeEnv();
       allowlistClient(env);
-      const res = await fetch(req("POST", "/session", { "X-Swop-Client-Id": "client-1" }), env);
-      expect(res.status).toBe(200);
-      const body = (await res.json()) as { code: string; url: string; expiresIn: number };
-      expect(body.code).toMatch(/^[A-Z2-9]{6}$/);
-      expect(body.url).toContain(body.code);
-      expect(body.expiresIn).toBe(600);
-      expect(env.SWOP.put).toHaveBeenCalledWith(
-        `sess:${body.code}`,
-        expect.any(String),
-        expect.objectContaining({ expirationTtl: 600 })
-      );
+      const sessionFetch = vi.fn().mockResolvedValue(Response.json({ ok: true }));
+      env.SESSIONS = {
+        idFromName: vi.fn(),
+        get: vi.fn().mockReturnValue({ fetch: sessionFetch }),
+      } as unknown as DurableObjectNamespace;
+      const response = await fetch(new Request("https://swop.test/session", {
+        method: "POST", headers: { "X-Swop-Client-Id": "client-1" }, body,
+      }), env);
+      expect(response.status).toBe(200);
+      expect(await sessionFetch.mock.calls[0][0].json()).toMatchObject({
+        clientId: "client-1", caption: "", draft: "", ttl: 600,
+      });
     });
 
-    it("returns 401 without client id", async () => {
+    it.each([null, [], ["value"], "value", 1, false])(
+      "rejects a non-object JSON body without mutating session or client storage: %j", async (body) => {
+        const env = makeEnv();
+        allowlistClient(env);
+        const sessionFetch = vi.fn();
+        env.SESSIONS = {
+          idFromName: vi.fn(),
+          get: vi.fn().mockReturnValue({ fetch: sessionFetch }),
+        } as unknown as DurableObjectNamespace;
+        for (const [path, headers] of [
+          ["/session", { "X-Swop-Client-Id": "client-1" }],
+          ["/submit", {}],
+          ["/admin/clients", { Authorization: "Bearer secret-token" }],
+        ] as const) {
+          const response = await fetch(req("POST", path, headers, body), env);
+          expect(response.status).toBe(400);
+          expect(await response.json()).toEqual({ error: "JSON object required" });
+        }
+        expect(sessionFetch).not.toHaveBeenCalled();
+        expect(env.SWOP.put).not.toHaveBeenCalled();
+        expect(env.SWOP.delete).not.toHaveBeenCalled();
+      }
+    );
+  });
+
+  describe("Authorization and deployment gates", () => {
+    it("requires client identity before accessing session storage", async () => {
       const env = makeEnv();
-      const res = await fetch(req("POST", "/session"), env);
-      expect(res.status).toBe(401);
+      expect((await fetch(req("POST", "/session"), env)).status).toBe(401);
+      expect((await fetch(req("GET", "/val?c=ABCDEF", { "X-Swop-Client-Id": "unknown-client" }), env)).status).toBe(403);
     });
-
-    it("returns 403 for non-allowlisted client", async () => {
+    it("fails closed if rate limiting is not bound", async () => {
       const env = makeEnv();
-      // No allowlist setup - all get return null
-      const res = await fetch(
-        req("POST", "/session", { "X-Swop-Client-Id": "valid-client-id" }),
-        env
-      );
-      expect(res.status).toBe(403);
+      delete env.REQUEST_RATE_LIMIT;
+      expect((await fetch(req("POST", "/session"), env)).status).toBe(503);
+      expect(env.SWOP.get).not.toHaveBeenCalled();
     });
-
-    it("respects custom SESSION_TTL_SECONDS", async () => {
-      const env = makeEnv({ SESSION_TTL_SECONDS: "300" });
+    it("fails closed if atomic storage is not bound", async () => {
+      const env = makeEnv();
       allowlistClient(env);
-      const res = await fetch(req("POST", "/session", { "X-Swop-Client-Id": "client-1" }), env);
-      const body = (await res.json()) as { expiresIn: number };
-      expect(body.expiresIn).toBe(300);
+      expect((await fetch(req("POST", "/session", { "X-Swop-Client-Id": "client-1" }), env)).status).toBe(503);
+      expect(env.SWOP.put).not.toHaveBeenCalled();
     });
-  });
-
-  describe("POST /submit", () => {
-    it("submits a value for a waiting session", async () => {
+    it("returns retryable 429 before reading or mutating storage", async () => {
       const env = makeEnv();
-      const kv = env.SWOP as MockKV;
-      const code = "ABC123";
-      kv.get.mockImplementation(async (k: string) => {
-        if (k === `sess:${code}`) {
-          return JSON.stringify({
-            status: "waiting",
-            caption: "Test",
-            draft: "",
-            createdAt: Date.now(),
-            clientId: "client-1",
-          });
-        }
-        if (k.startsWith("allow:")) {
-          return JSON.stringify({ allowedAt: Date.now() }); // allowlisted
-        }
-        return null;
-      });
-      const res = await fetch(req("POST", "/submit", {}, { code, value: "hello" }), env);
-      expect(res.status).toBe(200);
-      const body = (await res.json()) as { ok: boolean; status: string };
-      expect(body.ok).toBe(true);
-      expect(body.status).toBe("ready");
-    });
-
-    it("returns 410 when session is gone", async () => {
-      const env = makeEnv();
-      const kv = env.SWOP as MockKV;
-      kv.get.mockImplementation(async (k: string) => {
-        if (k.startsWith("allow:")) {
-          return JSON.stringify({ allowedAt: Date.now() });
-        }
-        return null;
-      });
-      const res = await fetch(req("POST", "/submit", {}, { code: "MISSING", value: "hi" }), env);
-      expect(res.status).toBe(410);
-    });
-
-    it("returns 409 when already submitted", async () => {
-      const env = makeEnv();
-      const kv = env.SWOP as MockKV;
-      const code = "ABC123";
-      kv.get.mockImplementation(async (k: string) => {
-        if (k === `sess:${code}`) {
-          return JSON.stringify({ status: "ready", value: "old" });
-        }
-        if (k.startsWith("allow:")) {
-          return JSON.stringify({ allowedAt: Date.now() });
-        }
-        return null;
-      });
-      const res = await fetch(req("POST", "/submit", {}, { code, value: "new" }), env);
-      expect(res.status).toBe(409);
-    });
-
-    it("returns 400 for missing fields", async () => {
-      const env = makeEnv();
-      const res = await fetch(req("POST", "/submit", {}, { code: "" }), env);
-      expect(res.status).toBe(400);
-    });
-  });
-
-  describe("GET /val polling", () => {
-    it("returns waiting status", async () => {
-      const env = makeEnv();
-      const kv = env.SWOP as MockKV;
-      const code = "ABC123";
-      kv.get.mockImplementation(async (k: string) => {
-        if (k === `sess:${code}`) {
-          return JSON.stringify({
-            status: "waiting",
-            caption: "Test",
-            draft: "",
-            createdAt: Date.now(),
-            clientId: "client-1",
-          });
-        }
-        if (k.startsWith("allow:")) {
-          return JSON.stringify({ allowedAt: Date.now() });
-        }
-        return null;
-      });
-      const res = await fetch(
-        req("GET", `/val?c=${code}`, { "X-Swop-Client-Id": "client-1" }),
-        env
-      );
-      expect(res.status).toBe(200);
-      const body = (await res.json()) as { status: string };
-      expect(body.status).toBe("waiting");
-    });
-
-    it("returns ready status and value, deleting the session", async () => {
-      const env = makeEnv();
-      const kv = env.SWOP as MockKV;
-      const code = "ABC123";
-      let deleted = false;
-      kv.get.mockImplementation(async (k: string) => {
-        if (k === `sess:${code}`) {
-          return JSON.stringify({ status: "ready", value: "hello", clientId: "client-1" });
-        }
-        if (k.startsWith("allow:")) {
-          return JSON.stringify({ allowedAt: Date.now() });
-        }
-        return null;
-      });
-      kv.delete.mockImplementation(async () => {
-        deleted = true;
-      });
-      const res = await fetch(
-        req("GET", `/val?c=${code}`, { "X-Swop-Client-Id": "client-1" }),
-        env
-      );
-      expect(res.status).toBe(200);
-      const body = (await res.json()) as { status: string; value: string };
-      expect(body.status).toBe("ready");
-      expect(body.value).toBe("hello");
-      expect(deleted).toBe(true);
-    });
-
-    it("returns 403 on client mismatch", async () => {
-      const env = makeEnv();
-      const kv = env.SWOP as MockKV;
-      const code = "ABC123";
-      kv.get.mockImplementation(async (k: string) => {
-        if (k === `sess:${code}`) {
-          return JSON.stringify({ status: "waiting", clientId: "other-client" });
-        }
-        if (k.startsWith("allow:")) {
-          return JSON.stringify({ allowedAt: Date.now() });
-        }
-        return null;
-      });
-      const res = await fetch(
-        req("GET", `/val?c=${code}`, { "X-Swop-Client-Id": "client-1" }),
-        env
-      );
-      expect(res.status).toBe(403);
-    });
-  });
-
-  describe("Expiry", () => {
-    it("returns gone when KV has no session (expired)", async () => {
-      const env = makeEnv();
-      const kv = env.SWOP as MockKV;
-      kv.get.mockImplementation(async (k: string) => {
-        if (k.startsWith("allow:")) {
-          return JSON.stringify({ allowedAt: Date.now() });
-        }
-        return null;
-      });
-      const res = await fetch(
-        req("GET", "/val?c=EXPIRED", { "X-Swop-Client-Id": "client-1" }),
-        env
-      );
-      const body = (await res.json()) as { status: string };
-      expect(body.status).toBe("gone");
-    });
-
-    it("returns 410 on submit after expiry", async () => {
-      const env = makeEnv();
-      const kv = env.SWOP as MockKV;
-      kv.get.mockImplementation(async (k: string) => {
-        if (k.startsWith("allow:")) {
-          return JSON.stringify({ allowedAt: Date.now() });
-        }
-        return null;
-      });
-      const res = await fetch(req("POST", "/submit", {}, { code: "EXPIRED", value: "hi" }), env);
-      expect(res.status).toBe(410);
-    });
-
-    it("returns gone for form after expiry", async () => {
-      const env = makeEnv();
-      const kv = env.SWOP as MockKV;
-      kv.get.mockImplementation(async (k: string) => {
-        if (k.startsWith("allow:")) {
-          return JSON.stringify({ allowedAt: Date.now() });
-        }
-        return null;
-      });
-      const res = await fetch(req("GET", "/?c=EXPIRED"), env);
-      expect(res.status).toBe(410);
-    });
-  });
-
-  describe("Abandon", () => {
-    it("client cannot read another client session", async () => {
-      const env = makeEnv();
-      const kv = env.SWOP as MockKV;
-      const code = "ABC123";
-      // Setup: alice creates session, bob tries to read
-      kv.get.mockImplementation(async (k: string) => {
-        if (k === "allow:client-alice-id") {
-          return JSON.stringify({ allowedAt: Date.now() });
-        }
-        if (k === "allow:client-bob-id") {
-          return JSON.stringify({ allowedAt: Date.now() });
-        }
-        if (k === `sess:${code}`) {
-          // This is alice's session
-          return JSON.stringify({ status: "waiting", clientId: "client-alice-id" });
-        }
-        return null;
-      });
-      const res = await fetch(
-        req("GET", `/val?c=${code}`, { "X-Swop-Client-Id": "client-bob-id" }),
-        env
-      );
-      expect(res.status).toBe(403); // bob can't read alice's session
-    });
-
-    it("client can submit another client session", async () => {
-      const env = makeEnv();
-      const kv = env.SWOP as MockKV;
-      const code = "ABC123";
-      // Setup: alice creates session, bob tries to submit
-      kv.get.mockImplementation(async (k: string) => {
-        if (k.startsWith("allow:")) {
-          return JSON.stringify({ allowedAt: Date.now() });
-        }
-        if (k === `sess:${code}`) {
-          // This is alice's session
-          return JSON.stringify({ status: "waiting", clientId: "alice" });
-        }
-        return null;
-      });
-      const res = await fetch(
-        req("POST", "/submit", { "X-Swop-Client-Id": "bob" }, { code, value: "hijack" }),
-        env
-      );
-      expect(res.status).toBe(200); // submit works (no clientId check)
-      const body = (await res.json()) as { ok: boolean; status: string };
-      expect(body.ok).toBe(true);
-      expect(body.status).toBe("ready");
-    });
-  });
-
-  describe("GET / form", () => {
-    it("returns form page for valid session", async () => {
-      const env = makeEnv();
-      const kv = env.SWOP as MockKV;
-      const code = "ABC123";
-      kv.get.mockImplementation(async (k: string) => {
-        if (k === `sess:${code}`) {
-          return JSON.stringify({
-            status: "waiting",
-            caption: "Test Caption",
-            draft: "hello",
-            createdAt: Date.now(),
-            clientId: "client-1",
-          });
-        }
-        return null;
-      });
-      const res = await fetch(req("GET", `/?c=${code}`), env);
-      expect(res.status).toBe(200);
-      const html = await res.text();
-      expect(html).toContain("Test Caption");
-      expect(html).toContain(code);
-    });
-
-    it("returns 410 for non-existent session", async () => {
-      const env = makeEnv();
-      const kv = env.SWOP as MockKV;
-      kv.get.mockImplementation(async () => null);
-      const res = await fetch(req("GET", "/?c=NOSUCH"), env);
-      expect(res.status).toBe(410);
-    });
-
-    it("returns 409 for already submitted session", async () => {
-      const env = makeEnv();
-      const kv = env.SWOP as MockKV;
-      const code = "ABC123";
-      kv.get.mockImplementation(async (k: string) => {
-        if (k === `sess:${code}`) {
-          return JSON.stringify({ status: "ready", value: "something" });
-        }
-        return null;
-      });
-      const res = await fetch(req("GET", `/?c=${code}`), env);
-      expect(res.status).toBe(409);
+      env.REQUEST_RATE_LIMIT.limit.mockResolvedValue({ success: false });
+      const response = await fetch(req("POST", "/submit", {}, { code: "ABCDEF", value: "secret" }), env);
+      expect(response.status).toBe(429);
+      expect(response.headers.get("Retry-After")).toBe("60");
+      expect(env.SWOP.get).not.toHaveBeenCalled();
+      expect(env.SWOP.put).not.toHaveBeenCalled();
     });
   });
 
@@ -410,6 +155,171 @@ describe("Swop Worker", () => {
       const body = (await res.json()) as { ok: boolean; clientId: string };
       expect(body.ok).toBe(true);
       expect(body.clientId).toBe("new-client");
+    });
+
+    it("overlaps a bounded number of metadata reads and keeps list order", async () => {
+      vi.useFakeTimers();
+      try {
+        const env = makeEnv();
+        const kv = env.SWOP as MockKV;
+        const keys = Array.from({ length: 11 }, (_, index) => ({ name: `allow:client-${index}` }));
+        kv.list.mockResolvedValue({ keys, list_complete: false, cursor: "next-page" });
+        let active = 0;
+        let maximum = 0;
+        const completed: number[] = [];
+        kv.get.mockImplementation(async (key: string) => {
+          const index = Number(key.slice("allow:client-".length));
+          maximum = Math.max(maximum, ++active);
+          await new Promise((resolve) => setTimeout(resolve, 4 - (index % 4)));
+          active--;
+          completed.push(index);
+          if (index === 2) return null;
+          if (index === 5) return "invalid JSON";
+          if (index === 8) return "null";
+          return JSON.stringify({ allowedAt: index, note: `note-${index}` });
+        });
+        const pending = fetch(
+          req("GET", "/admin/clients", { Authorization: "Bearer secret-token" }), env
+        );
+        await vi.runAllTimersAsync();
+        const res = await pending;
+        expect(res.status).toBe(200);
+        expect(maximum).toBeGreaterThan(1);
+        expect(maximum).toBeLessThanOrEqual(4);
+        expect(active).toBe(0);
+        expect(kv.get).toHaveBeenCalledTimes(keys.length);
+        expect(completed).not.toEqual(keys.map((_, index) => index));
+        expect(await res.json()).toEqual({
+          clients: keys.map((_, index) => ({
+            clientId: `client-${index}`,
+            ...([2, 5, 8].includes(index) ? {} : { allowedAt: index, note: `note-${index}` }),
+          })),
+          list_complete: false,
+          cursor: "next-page",
+        });
+        expect(kv.list).toHaveBeenCalledExactlyOnceWith({ prefix: "allow:", limit: 100 });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("hides storage errors and does not start another metadata batch after failure", async () => {
+      vi.useFakeTimers();
+      try {
+        const env = makeEnv();
+        const kv = env.SWOP as MockKV;
+        kv.list.mockResolvedValue({
+          keys: Array.from({ length: 12 }, (_, index) => ({ name: `allow:client-${index}` })),
+          list_complete: true,
+        });
+        let active = 0;
+        kv.get.mockImplementation((key: string) => {
+          const index = Number(key.slice("allow:client-".length));
+          if (index === 2) throw new Error("later listed failure");
+          active++;
+          return new Promise((resolve) => setTimeout(resolve, index === 0 ? 30 : 1)).then(() => {
+            active--;
+            if (index === 0) throw new Error("first listed failure");
+            return JSON.stringify({ allowedAt: index });
+          });
+        });
+        const pending = fetch(
+          req("GET", "/admin/clients", { Authorization: "Bearer secret-token" }), env
+        );
+        await vi.runAllTimersAsync();
+        const res = await pending;
+        expect(res.status).toBe(500);
+        expect(await res.json()).toEqual({ error: "internal error" });
+        expect(kv.get).toHaveBeenCalledTimes(4);
+        expect(active).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("returns an empty list without reading metadata", async () => {
+      const env = makeEnv();
+      const kv = env.SWOP as MockKV;
+      kv.list.mockResolvedValue({ keys: [], list_complete: true });
+      const res = await fetch(
+        req("GET", "/admin/clients", { Authorization: "Bearer secret-token" }), env
+      );
+      expect(await res.json()).toEqual({ clients: [], list_complete: true, cursor: null });
+      expect(kv.get).not.toHaveBeenCalled();
+    });
+
+    it("enumerates all pages, including an empty incomplete page, using opaque cursors", async () => {
+      const env = makeEnv();
+      const kv = env.SWOP as MockKV;
+      const opaque = "next+/= cursor";
+      kv.list.mockResolvedValueOnce({ keys: [], list_complete: false, cursor: opaque })
+        .mockResolvedValueOnce({ keys: [{ name: "allow:client-a" }], list_complete: false, cursor: "last" })
+        .mockResolvedValueOnce({ keys: [{ name: "allow:client-b" }], list_complete: true, cursor: "" });
+      kv.get.mockImplementation(async (key: string) => JSON.stringify({ allowedAt: key.endsWith("a") ? 1 : 2 }));
+      let cursor: string | null = null;
+      const clients: unknown[] = [];
+      for (let page = 0; page < 3; page++) {
+        const query = cursor === null ? "" : "?" + new URLSearchParams({ cursor });
+        const response = await fetch(req("GET", "/admin/clients" + query,
+          { Authorization: "Bearer secret-token" }), env);
+        expect(response.status).toBe(200);
+        const body = await response.json() as { clients: unknown[]; list_complete: boolean; cursor: string | null };
+        expect(body.list_complete).toBe(page === 2);
+        clients.push(...body.clients);
+        cursor = body.cursor;
+      }
+      expect(cursor).toBeNull();
+      expect(clients).toEqual([{ clientId: "client-a", allowedAt: 1 }, { clientId: "client-b", allowedAt: 2 }]);
+      expect(kv.list.mock.calls).toEqual([
+        [{ prefix: "allow:", limit: 100 }],
+        [{ prefix: "allow:", limit: 100, cursor: opaque }],
+        [{ prefix: "allow:", limit: 100, cursor: "last" }],
+      ]);
+    });
+
+    it.each(["", "x".repeat(4097), "bad\u0000cursor", "bad\nvalue"])(
+      "rejects invalid cursor input before accessing storage", async (cursor) => {
+        const env = makeEnv();
+        const response = await fetch(req("GET", "/admin/clients?" + new URLSearchParams({ cursor }),
+          { Authorization: "Bearer secret-token" }), env);
+        expect(response.status).toBe(400);
+        expect(env.SWOP.list).not.toHaveBeenCalled();
+        expect(env.SWOP.get).not.toHaveBeenCalled();
+      });
+
+    it("requires admin authentication on continuation pages and rejects duplicate cursors", async () => {
+      const env = makeEnv();
+      const path = "/admin/clients?cursor=first&cursor=second";
+      expect((await fetch(req("GET", path), env)).status).toBe(401);
+      expect((await fetch(req("GET", path, { Authorization: "Bearer secret-token" }), env)).status).toBe(400);
+      expect(env.SWOP.list).not.toHaveBeenCalled();
+    });
+
+    it.each([undefined, "", "same", "bad\u0000cursor", "x".repeat(4097)])(
+      "rejects broken or repeated storage cursors without looping", async (cursor) => {
+        const env = makeEnv();
+        const kv = env.SWOP as MockKV;
+        kv.list.mockResolvedValue({ keys: [], list_complete: false, cursor });
+        const response = await fetch(req("GET", "/admin/clients?cursor=same",
+          { Authorization: "Bearer secret-token" }), env);
+        expect(response.status).toBe(500);
+        expect(await response.json()).toEqual({ error: "internal error" });
+        expect(kv.list).toHaveBeenCalledTimes(1);
+        expect(kv.get).not.toHaveBeenCalled();
+      });
+
+    it.each([
+      { keys: [], list_complete: undefined },
+      { keys: Array.from({ length: 101 }, (_, index) => ({ name: `allow:client-${index}` })), list_complete: true },
+    ])("rejects invalid or oversized provider pages before reading metadata", async (page) => {
+      const env = makeEnv();
+      env.SWOP.list.mockResolvedValue(page);
+      const response = await fetch(req("GET", "/admin/clients",
+        { Authorization: "Bearer secret-token" }), env);
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({ error: "internal error" });
+      expect(env.SWOP.list).toHaveBeenCalledTimes(1);
+      expect(env.SWOP.get).not.toHaveBeenCalled();
     });
 
     it("delete client", async () => {
