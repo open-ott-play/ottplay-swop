@@ -1,5 +1,14 @@
 # ottplay-swop
 
+[![SWOP mobile TV-code entry page in perspective](docs/images/hero.png)](docs/images/swop-entry.jpg)
+
+*The actual mobile entry page, captured locally at 432 × 768 with an empty code.
+No live TV session or account is shown. [Original and regeneration](docs/images/README.md).*
+
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/15473/badge)](https://www.bestpractices.dev/en/projects/15473)
+
+[![Fuzzing: RC only](https://img.shields.io/badge/Fuzzing-RC%20only-blue)](docs/fuzzing.md)
+
 Cloudflare Worker for one-time session handoff: desktop creates a short code, mobile fills a form, desktop polls and burns the value after read.
 
 <!-- ci-release-process:start -->
@@ -8,180 +17,179 @@ Cloudflare Worker for one-time session handoff: desktop creates a short code, mo
 See the [release strategy](RELEASING.md) for validation, nightly, beta, RC and stable promotion rules, and the [operator runbook](docs/release-workflow.md) for local commands.
 <!-- ci-release-process:end -->
 
-## How it works
+## Installation authorization
 
-```mermaid
-sequenceDiagram
-  autonumber
-  actor Admin as Operator
-  actor TV as TV / desktop<br/>(ottplay-foss)
-  participant W as Worker + KV
-  actor Phone as Phone browser
+All TVs served by an authorized player installation can use remote text entry.
+No per-TV allowlist is needed for this flow. The player uses its same-origin
+`/swop` relay; that backend injects its own `Authorization: Bearer <token>`.
+The installation token is never included in static assets, browser responses,
+localStorage, QR codes, or input links.
 
-  Note over Admin,W: Optional once: allowlist client id
-  Admin->>W: POST /admin/clients<br/>(Bearer ADMIN_TOKEN)
-  W-->>Admin: 201 allowed
+Configure the Worker secret `INSTALLATION_CREDENTIALS_JSON` as a JSON array of
+`{id, token, origins}` objects. Give each installation a different randomly
+generated token of at least 256 bits (64 hexadecimal characters works) and a
+list of exact origins, including scheme and any nondefault port. `originPolicy`
+defaults to `require-origin`. Register each
+local LAN/localhost origin separately. Tokens must match `[A-Za-z0-9_-]{32,256}`.
+Use the Terraform Cloud sensitive variable `installation_credentials_json` or
+`wrangler secret put INSTALLATION_CREDENTIALS_JSON`; never commit real values.
 
-  TV->>W: POST /session<br/>X-Swop-Client-Id + caption/draft
-  Note over W: Fail closed if id missing / not allowlisted
-  W-->>TV: code, url, expiresIn
-  Note over TV: Show QR / link / code
-  Phone->>W: GET /?c=CODE
-  W-->>Phone: HTML form (no client id)
-  Phone->>W: POST /submit<br/>(code, value)
-  W-->>Phone: ok
-  loop Poll until ready / gone / TTL
-    TV->>W: GET /val?c=CODE<br/>X-Swop-Client-Id
-    alt waiting
-      W-->>TV: status waiting
-    else ready (burn-after-read)
-      W-->>TV: status ready + value
-      Note over W: Session deleted from KV
-    else missing / burned / expired
-      W-->>TV: status gone
-    else client mismatch
-      W-->>TV: 403 client mismatch
-    end
-  end
-```
+The relay must:
 
-## API
+- Accept only session creation and polling, and always overwrite the upstream
+  Authorization header with its own credential. Never relay `/admin`, arbitrary
+  paths, redirects, or attacker-chosen upstream URLs.
+- Validate the browser Origin (or Referer for same-origin GET/older browsers)
+  against its actual scheme and host before adding the credential; reject
+  cross-site requests and ambiguous/missing browser provenance.
+- Forward that validated origin to SWOP. The Worker checks it against the
+  credential's exact origin list and rejects `Sec-Fetch-Site: cross-site`.
+- Keep credentials server-side and ensure errors and proxy configuration APIs
+  never disclose them. Origin alone never grants authorization.
 
-| Method | Path | Auth | Description |
-|--------|------|------|-------------|
-| POST | /session | allowlisted `X-Swop-Client-Id` | Create session; stores clientId; returns code, url, expiresIn |
-| GET | /?c=CODE | none | Mobile HTML form for the session |
-| POST | /submit | none | Submit value (code, value); sets status ready |
-| GET | /val?c=CODE | allowlisted client id; must match session | Poll waiting/ready/gone; burn-after-read on ready |
-| GET | /health | none | ok true |
-| POST | /admin/clients | Bearer `ADMIN_TOKEN` | Allowlist a client id |
-| DELETE | /admin/clients?id=… | Bearer `ADMIN_TOKEN` | Remove allowlist entry |
-| GET | /admin/clients | Bearer `ADMIN_TOKEN` | List allowlisted client ids |
+Managed relays such as here.now may enforce browser same-origin checks themselves
+and strip Origin/Referer before forwarding. Enroll only that backend credential
+with explicit `originPolicy: "trusted-proxy"`. It permits missing provenance
+only for that credential; present foreign Origin/Referer and cross-site metadata
+still fail. Never enable this on an unrestricted public relay. Responses to
+requests without an Origin do not grant an Access-Control-Allow-Origin header.
+Local installation credentials keep the default strict policy.
 
-CORS enabled for GET, POST, DELETE, OPTIONS.
+A copied player, Device ID, or session exchange does not grant an installation
+credential. A captured session capability is limited to its original session,
+installation, client, and original expiry. Public browser applications cannot
+cryptographically attest where a user is running their own modified browser;
+a determined attacker can relay public traffic through an authorized site.
+Backend credentials plus browser origin checks prevent ordinary copied-site
+use and direct unauthorized SWOP access, not an arbitrary non-browser relay.
 
-## Access control
+### API flow
 
-Operator guide for keeping Cloudflare KV (and Worker invocations) limited to
-**your** installs. Random FOSS downloads that point `swopBaseUrl` at your Worker
-must not be able to create sessions or poll `/val`.
+1. The player sends `POST /swop/session` with JSON `{caption, draft, clientId}`.
+   `X-Swop-Client-Id` (or `X-Ottplay-Client-Id`) is also supported. IDs have
+   8–128 characters from `[A-Za-z0-9._:-]`; they identify ownership, not permission.
+2. The relay adds its installation credential. SWOP returns
+   `{code, url, expiresIn, sessionToken, clientId, entryUrl, entryCode}`. The 256-bit `sessionToken` is the read
+   capability: keep it in memory and never place it in the QR code or phone URL.
+   Legacy TVs without secure random-number support may omit clientId during
+   creation. The Worker issues a random owner ID; use the returned clientId
+   for this session's polls. Missing or invalid poll IDs are rejected.
+3. Show `entryUrl` and `entryCode` on the TV for manual browser entry, and encode
+   the complete returned `url` in the QR/link. The QR URL contains a separate
+   256-bit write capability (`?c=CODE&t=TOKEN`). Opening it renders the phone form;
+   entering the six-character session ID alone cannot disclose the draft or submit a value.
+   For manual entry, users open `entryUrl` and enter the 12-character code, shown
+   as `ABCDEF-GHJKLM`. Lowercase, ASCII whitespace, and the optional hyphen are
+   accepted; ambiguous `0`, `O`, `1`, and `I` are never generated. The root page
+   is a simple code form, so users do not need a phone or a long URL.
+4. The phone sends `POST /submit` with `{code, value, token}`. It needs neither
+   the installation credential nor the Device ID. The supplied link is its
+   temporary permission to enter text for that one session.
+   The manual form instead sends `{code, value, entryCode}`. Only the hash of
+   the full normalized manual code is stored. Eight incorrect manual attempts
+   across form viewing and submission lock that manual code until session expiry;
+   successful form viewing neither resets the counter nor extends expiry. The
+   independent QR capability remains usable after manual lockout. Invalid,
+   expired, and locked codes receive the same error. Manual entry does not grant
+   read access or expose either QR or read token.
+5. The player polls `POST /swop/val` with `{code, clientId, sessionToken}`.
+   `GET /swop/val?c=CODE` with `X-Swop-Client-Id` and
+   `X-Swop-Session-Token` remains supported. The relay adds its credential.
+   SWOP returns `waiting`, `ready` with `value`, or `gone`.
 
-### Why
+Both capabilities are hashed before storage. Responses are `Cache-Control:
+no-store`; phone pages use `Referrer-Policy: no-referrer`. Session allocation,
+submission, and consumption use SQLite-backed Durable Object transactions.
+Concurrent reads consume the value only once; expiry tombstones prevent replay
+or premature reuse. Installation session expiry is never extended by submit.
 
-Anyone can download a FOSS ottplay binary and point it at our Worker. A shared
-secret in the repo would not help: every downloader would have it. "Vasya
-Pupkin" installs must not burn KV quota by creating sessions or polling `/val`.
+The existing rate limiter permits 240 requests per minute. Authenticated
+installation calls share a quota by installation and Cloudflare-observed source
+IP, so attacker-selected Device IDs do not bypass the quota. Unauthenticated,
+legacy, phone, and admin calls use the source-IP quota. The Worker checks
+installation headers and quota before reading POST bodies; rejected streams are
+cancelled without delaying the response. Valid installation credentials use the
+same installation/IP quota even when the owner ID is missing or malformed.
+Missing rate-limit or session-storage bindings fail closed. `GET /health` and OPTIONS are available
+without authentication.
 
-The fix is an **allowlist**: only TVs/desktops whose stable client id is stored
-in KV under `allow:{clientId}` can call protected routes. Phone browsers that
-open the QR session URL do **not** send a client id and do not need one.
+### Legacy compatibility and admin
 
-### Client id
+Existing direct clients without an Authorization header still use KV entries
+`allow:{clientId}`. Legacy sessions retain their existing wire format and phone
+flow. Installation sessions cannot be read using the legacy allowlist, another
+installation, another client, or a write token. A wrong installation credential
+never falls back to a legacy allowlist entry.
 
-Reuse the player **Device UUID** (`dev_…`):
+`/admin/clients` remains protected exclusively by `ADMIN_TOKEN`: POST adds
+`{clientId, note}`, GET lists entries, and DELETE with `?id=...` revokes an entry.
+An installation credential cannot administer the service. Missing admin
+configuration returns 503; an invalid admin credential returns 401.
 
-- Shown in **About** / **Settings → Remote control**
-- Stored in browser `localStorage` as `deviceId`
-- Example shape: `dev_a1b2c3d4e5`
+`GET /admin/clients` returns one page of at most 100 entries:
+`{"clients": [...], "list_complete": false, "cursor": "opaque-value"}`.
+To enumerate the complete allowlist, send the returned cursor in the next
+request's query string, encoded with `URLSearchParams({cursor})`, and keep the
+same admin Authorization header. Stop only when `list_complete` is true; the
+final cursor is `null`. An empty `clients` array can still have a continuation.
+Do not trim, interpret or reuse a completed cursor. A client should stop on a
+repeated cursor or any error instead of retrying indefinitely.
 
-**Rules:** trim whitespace; length **8–128**; charset `[A-Za-z0-9._:-]`.
+Each request performs one KV list operation and at most 100 metadata reads,
+with no more than four metadata reads in flight. Cursors must be nonempty,
+contain no ASCII control characters, and be at most 4096 characters; duplicate
+or invalid query cursors return 400. A malformed or immediately repeated KV
+continuation returns a sanitized 500. KV pagination is not a point-in-time
+snapshot: concurrent allowlist updates may affect pages. See Cloudflare's
+[list API](https://developers.cloudflare.com/kv/api/list-keys/) and
+[operation limits](https://developers.cloudflare.com/kv/platform/limits/).
 
-**Headers** (either name works):
-
-- `X-Swop-Client-Id: <stable-id>`
-- `X-Ottplay-Client-Id: <stable-id>` (alias)
-
-### What is protected / not
-
-See the [API](#api) table above. Summary:
-
-| Kind | Routes |
-|------|--------|
-| **Protected** (allowlisted client id) | `POST /session`, `GET /val` |
-| **Unprotected** (by design) | `GET /?c=`, `POST /submit`, `GET /health`, `OPTIONS` |
-| **Admin** (Bearer ADMIN_TOKEN) | `/admin/clients*` |
-
-If ADMIN_TOKEN is unset, admin routes return **503** and client routes still
-**fail closed** (nobody is allowlisted until you configure the token and add ids).
-
-**Errors:** missing/invalid id -> 401 missing client id; not allowlisted -> 403 client not allowed; /val mismatch -> 403 client mismatch.
-
-### Admin setup (exact steps)
-
-1. Set the admin secret (never put it in `[vars]` or commit it):
-
-   ```bash
-   wrangler secret put ADMIN_TOKEN
-   ```
-
-2. Deploy the Worker (npm run deploy / CI).
-
-3. Set your base URL (workers.dev or custom domain):
-
-   ```bash
-   BASE=https://ottplay-swop.<account>.workers.dev
-   ```
-
-4. Allowlist / list / revoke clients (optional note field for humans):
-
-   ```bash
-   # Allowlist
-   curl -X POST "$BASE/admin/clients" \
-     -H "Authorization: Bearer $ADMIN_TOKEN" \
-     -H "Content-Type: application/json" \
-     -d '{"clientId":"dev_a1b2c3d4e5","note":"living-room"}'
-
-   # List
-   curl -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/admin/clients"
-
-   # Revoke
-   curl -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" \
-     "$BASE/admin/clients?id=dev_a1b2c3d4e5"
-   ```
-
-### Manual authorize flow
-
-1. Open the player on the TV/desktop.
-2. Copy Device ID from About / Settings → Remote control (or localStorage.deviceId).
-3. Run the POST admin/clients example above with that id.
-4. Confirm the player sends X-Swop-Client-Id (or alias) on /session and /val, and swopBaseUrl points at your Worker.
-
-### Can `deploy.sh` auto-add clients?
-
-**Today:** `ottplay-foss/deploy.sh` only pulls/runs Docker. It does **not** know
-a browser `deviceId` — that id is created on first player load in
-`localStorage`, after the container is already up. So the current script cannot
-auto-allowlist.
-
-**Yes, we can extend it** for *our* operator installs (optional path, not
-default):
-
-| Piece | Notes |
-|-------|--------|
-| Env on deploy host | `SWOP_BASE_URL`, `SWOP_ADMIN_TOKEN` (secret on the host only — **never** in the image or git), optional `SWOP_CLIENT_ID` |
-| If `SWOP_CLIENT_ID` unset | Generate once (`dev_<hex>` UUID) and persist next to the container (host file / volume) |
-| After container is up | `curl -X POST "$SWOP_BASE_URL/admin/clients" -H "Authorization: Bearer $SWOP_ADMIN_TOKEN" …` |
-| Inject the same id | Future: docker env / settings bootstrap / server-injected config so the player sends that header |
-
-Until the foss client is wired to send the header and use `swopBaseUrl`,
-auto-allow alone is **not** enough.
-
-**Public Docker Hub image** must **not** ship `ADMIN_TOKEN` or a pre-allowlisted
-id.
-
-### Future foss work (checklist)
-
-- [ ] Generate/persist Device UUID (already exists as `deviceId`)
-- [ ] Setting `swopBaseUrl` (empty = remote text entry disabled)
-- [ ] ♥™ / remote VKB: `POST /session` + poll `GET /val` with
-      `X-Swop-Client-Id` (or alias)
-- [ ] Hide key / entry UI when base URL is empty
-- [ ] Link player docs to this repo's Access control section
-
-Client wiring lives in [ottplay-foss](https://github.com/open-ott-play/ottplay-foss);
-this Worker PR only ships the allowlist API.
+The storage migration retains all allowlist entries and admin credentials.
+Old pending KV sessions expire naturally; start a fresh text-entry session
+following the cutover. See [atomic session migration](docs/atomic-session-migration.md).
 
 ## Setup
+
+### VPortal relay
+
+`POST /vportal/api` accepts the player envelope `{url, params}` and forwards only
+`params` as JSON to an operator-approved portal API. `params.app` must be
+`ott-play` and `params.key` must be a nonempty string. The player-host backend
+must overwrite Authorization with its private installation Bearer credential
+and enforce same-origin access, using the same enrollment and origin policy as
+SWOP. This endpoint does not accept the legacy Device ID allowlist and does not
+require a text-entry session or client ID.
+
+Set Terraform's `vportal_endpoints` to the exact API URLs the installation needs;
+it becomes the `VPORTAL_ENDPOINTS_JSON` binding. Its default empty list disables
+the relay. URLs must use canonical HTTP(S), a DNS hostname and the default port,
+without userinfo, query, fragment, percent encoding, or path normalization. There
+are no built-in destinations. Choose only operator-trusted portal hosts; the
+allowlist is an exact destination gate, not a DNS ownership or IP-pinning check.
+HTTP remains available for existing portals; use HTTPS when the portal supports
+it. Never include portal keys in endpoint configuration.
+
+Requests are limited to 128 KiB, encoded params to 64 KiB, responses to 8 MiB,
+and the upstream operation including response body to 25 seconds. The existing
+rate limiter uses a separate VPortal installation/IP key, preserving SWOP's
+quota. At most two relays buffer responses per Worker isolate; additional calls
+receive 503 with `Retry-After: 5`. Redirects are refused. Only fixed JSON headers
+and `User-Agent: OTT-play-FOSS/1.0` accompany the params; caller cookies and
+Authorization never reach the portal. Upstream error bodies and transport
+details are not returned or logged. Valid JSON success bodies are passed through
+with `application/json`, `nosniff`, and no-store, including legacy PHP responses
+that declare another MIME type. No relay response permits cross-origin CORS.
+Relay failures include a fixed `code` (`upstream_http`, `transport`,
+`response_limit`, `invalid_json`, or `timeout`) for operational diagnosis;
+`upstream_http` also supplies the numeric `upstreamStatus`. No upstream URL,
+body, credential, or exception message appears in this diagnostic response.
+
+For a static player host, configure a same-origin backend proxy at
+`/vportal/api` targeting this Worker's `/vportal/api`, with the installation
+credential injected on the server. Do not expose that credential in browser
+JavaScript, query parameters, or the proxy response.
+
+### Local development
 
 1. Copy example wrangler config to wrangler.toml; fill placeholders.
 2. Install project dependencies.
@@ -189,85 +197,78 @@ this Worker PR only ships the allowlist API.
 
 wrangler.toml is gitignored and must never be committed with real credentials.
 
-Note: no CF credentials in terraform; keep them outside .tf and state.
+The npm overrides keep the Miniflare toolchain on patched `sharp 0.35.5` and
+`undici 8.12.4` dependencies. Tests run directly against Miniflare and Vitest;
+they do not need the separate Cloudflare Vitest worker-pool package.
+
+Keep credentials out of tracked `.tf` and variable files. This module passes
+Worker secret bindings through Terraform, so sensitive values can be retained
+in state and saved plans even when CLI output redacts them. Restrict access to
+those files and the remote workspace; see
+[Terraform sensitive-data handling](https://developer.hashicorp.com/terraform/language/manage-sensitive-data).
 
 ## Infrastructure (Terraform Cloud)
 
 Durable Cloudflare resources — Workers KV namespace **and** the Worker script — are managed with Terraform Cloud.
 
 - **Organization:** `open-ott-play`
-- **Workspace:** `ottplay-swop` — create in the TFC UI if it does not exist yet
+- **Workspace:** `ottplay-swop`, as configured in `terraform/versions.tf`
 - **Working directory:** `terraform`
 - **Execution mode:** Remote (CLI-driven runs upload local `terraform/`, including `terraform/build/worker.js`)
-- **VCS:** optional — connect this GitHub repo in the TFC UI via the org OAuth app when available; until then use CLI-driven remote runs (same pattern as sibling workspaces)
+- **VCS:** optional; CLI-driven remote runs do not require a VCS connection
 - **VCS trigger patterns** (when connected): `terraform/**/*`
-- **Credentials** (never commit; Global API Key auth like personal CF terraform):
+- **Variables** (never commit real credentials; the provider uses Global API Key authentication):
   - `account` — Cloudflare Account ID
   - `email` — Cloudflare login email
   - `key` (sensitive) — Cloudflare Global API Key
   - `public_base_url` — bound to the Worker as `PUBLIC_BASE_URL` (default `https://swop.2560801.xyz`)
   - `session_ttl_seconds` — bound as `SESSION_TTL_SECONDS` (default `600`)
+  - `vportal_endpoints` — exact allowed VPortal API URLs as a Terraform `list(string)`; default `[]` disables the relay
+  - `installation_credentials_json` (sensitive, optional) — JSON installation registry stored only as a secret binding
   - `admin_token` (sensitive, optional) — when set, Terraform manages the `ADMIN_TOKEN` secret_text binding; when empty, `keep_bindings = ["secret_text"]` preserves the existing Wrangler secret
-  - TFC remote runs (this workspace is remote): set workspace variables above — local bashrc `TF_VAR_*` is **not** used by the TFC runner
+  - For remote runs, configure the variables in the selected HCP Terraform workspace
   - Local overrides only if you switch execution to local or use `terraform.tfvars` / `-var`
 
 ### Build the Worker artifact (required before plan/apply)
 
-Terraform uploads `terraform/build/worker.js` via `cloudflare_workers_script`. Always rebuild the bundle into that path before plan/apply (see package script `build:terraform` and the matching helper in `scripts/`). The package `build` step produces `dist/index.js`, which must be copied to `terraform/build/worker.js` (gitignored; `terraform/build/.gitkeep` is kept).
+Terraform uploads `terraform/build/worker.js` via `cloudflare_workers_script`. For a Worker code deployment, rebuild the bundle into that path before plan/apply (see package script `build:terraform` and the matching helper in `scripts/`). The package `build` step produces `dist/index.js`, which must be copied to `terraform/build/worker.js` (gitignored; `terraform/build/.gitkeep` is kept). For an infrastructure-only import, retain the exact deployed artifact as described below.
 
 Then from `terraform/`: `terraform init`, `terraform plan`, `terraform apply`.
 
-**What Terraform owns:** KV namespace (`cloudflare_workers_kv_namespace.swop`) and Worker script (`cloudflare_workers_script.swop`) with KV + plain_text bindings.
+**What Terraform owns:** KV namespace (`cloudflare_workers_kv_namespace.swop`) and Worker script (`cloudflare_workers_script.swop`) with KV, Durable Objects, rate limiter, plain text, and optional secret bindings.
 
-**Outside Terraform for now:** custom hostname / route for `swop.2560801.xyz` (already live). Do not remove it from the Cloudflare dashboard unless you are ready to manage it in TF with the correct zone id.
+**Existing custom domains (optional):** `custom_domain_hostname` defaults to `null`, so other installations do not adopt this project's hostname. To adopt a domain already routed to the configured production Worker, set this non-secret Terraform variable persistently in the deployment workspace. Terraform looks up that exact existing route and imports it with `prevent_destroy`; it does not provision a new hostname. Keep the variable set on subsequent runs to retain ownership.
+
+For an import-only change, preserve the exact deployed configuration and `terraform/build/worker.js` artifact. Review a full plan showing one import, zero resource additions/updates/deletions, and a Worker `no-op` before applying. Rebuilding current application source is unnecessary for this ownership change. A missing or mismatched existing domain fails the plan.
 
 **Wrangler still useful for:** local `dev` / `tail` and secret experiments. Prefer Terraform apply for production script updates.
 
 **Credentials never in git.** Root and `terraform/` gitignores exclude wrangler.toml, tfvars, `.env*`, credential material, `terraform/build/worker.js`, and local Terraform state/plan files.
 
-### Running locally (disconnect from Terraform Cloud)
+<a id="running-locally-disconnect-from-terraform-cloud"></a>
 
-Use this when you want `terraform plan` / `apply` on your machine **without** HCP Terraform remote execution or remote state.
+### Local development and state ownership
 
-Work from the Terraform root: `cd terraform`. The `cloud {}` block lives in `terraform/versions.tf` (organization `open-ott-play`, workspace `ottplay-swop`).
+Use the local Wrangler development flow above for application experiments.
+The checked-in `terraform/versions.tf` selects the `open-ott-play` organization's
+`ottplay-swop` workspace. Configure your own workspace and Cloudflare resources
+for a separate installation; do not assume access to that deployment.
 
-#### Temporary detach (recommended for experiments)
+Moving existing resources between remote and local state is a state migration,
+not a prerequisite for local application development. Removing `.terraform` only discards local
+initialization metadata; it does not transfer resource ownership. Starting a
+fresh local state against existing resources can propose duplicate resources or
+conflict with the remote workspace.
 
-1. Comment out the entire `cloud { ... }` block in `terraform/versions.tf`.
-2. Clear the local backend cache:
-   ```bash
-   cd terraform
-   rm -rf .terraform
-   ```
-3. Re-init (local state by default):
-   ```bash
-   terraform init
-   ```
-4. Provide variables locally — TFC workspace variables are **not** used when detached:
-   ```bash
-   # e.g. terraform.tfvars (gitignored) or:
-   # export TF_VAR_account=... TF_VAR_email=... TF_VAR_key=...
-   terraform plan
-   terraform apply
-   ```
+Before an intentional migration, stop concurrent writers, preserve a protected
+state backup, and review the source and destination state together with the
+resource owners. Verify the resulting plan before any apply and retain a tested
+rollback path. Do not delete a local state file to switch back to remote
+execution or apply the same resources from independent states. State backups and
+saved plans may contain secrets and must stay outside Git.
 
-#### Keep existing remote state locally (optional)
-
-While still attached to TFC (from `terraform/`):
-
-```bash
-terraform state pull > terraform.tfstate
-```
-
-Then comment out `cloud {}` in `versions.tf`, `rm -rf .terraform`, `terraform init`, and confirm with `terraform state list`. Keep `terraform.tfstate` **gitignored** — never commit it.
-
-#### Warnings
-
-- Do not apply from both TFC and local against the same resources without coordinating state (drift / conflicts).
-- To re-enable TFC: uncomment `cloud {}`, remove local `.terraform` (and local state if migrating back), then `terraform init`. Only `state push` / migrate if you know what you are doing.
-- Never commit credentials, `terraform.tfvars` with secrets, or state files.
-
-Requires Terraform ≥ 1.5 (HCP Terraform `cloud {}` block; not the old `backend "remote"` syntax).
+This module requires Terraform **1.15.7 or later**, as declared in
+[`terraform/versions.tf`](terraform/versions.tf).
 
 ## Scripts
 
@@ -278,3 +279,22 @@ Requires Terraform ≥ 1.5 (HCP Terraform `cloud {}` block; not the old `backend
 - package script:build:terraform -> helper that fills `terraform/build/worker.js`
 - `scripts/build-worker-for-terraform.sh` — required before `terraform plan`/`apply`
 - `scripts/render-wrangler.sh` — fill local `wrangler.toml` from terraform outputs for dev/tail (run from **repo root**)
+
+## Project maintenance
+
+See [contribution and test requirements](CONTRIBUTING.md), the
+[security reporting policy](SECURITY.md), [security design](docs/security-design.md),
+and the [OpenSSF evidence and remaining criteria](docs/openssf-evidence.md).
+
+## RC fuzzing
+
+Public release candidates run bounded, offline mutation campaigns against
+installation authorization and wire validation. See the [fuzzing guide](docs/fuzzing.md)
+for targets, synthetic credentials, budgets, diagnostics and reproduction.
+Ordinary PRs and beta builds do not run mutation campaigns.
+
+## Project practices
+
+[Contribute](CONTRIBUTING.md) · [Governance](GOVERNANCE.md) ·
+[Code of Conduct](CODE_OF_CONDUCT.md) · [Roadmap](ROADMAP.md) ·
+[Quality and assessment scope](docs/quality.md)
