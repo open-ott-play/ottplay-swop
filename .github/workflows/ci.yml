@@ -10,7 +10,7 @@ permissions:
 jobs:
   typecheck:
     name: Typecheck
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@e7396c56d92fadf8779efca2dc1b8164e364b977
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@2ebd42795e5e54f388e1174ccb6ba9f5b2778d9f
     permissions:
       contents: read
       actions: write
@@ -28,7 +28,7 @@ jobs:
   build:
     name: Build
     needs: typecheck
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@e7396c56d92fadf8779efca2dc1b8164e364b977
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@2ebd42795e5e54f388e1174ccb6ba9f5b2778d9f
     permissions:
       contents: read
       actions: write
