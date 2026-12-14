@@ -10,7 +10,7 @@ permissions:
 jobs:
   typecheck:
     name: Typecheck
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@e7396c56d92fadf8779efca2dc1b8164e364b977
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@2cdf603f9933740252f038af4218c2a2547aa6a3
     permissions:
       contents: read
       actions: write
@@ -28,7 +28,7 @@ jobs:
   build:
     name: Build
     needs: typecheck
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@e7396c56d92fadf8779efca2dc1b8164e364b977
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/runner-ladder.yml@2cdf603f9933740252f038af4218c2a2547aa6a3
     permissions:
       contents: read
       actions: write
@@ -65,7 +65,9 @@ jobs:
       - name: Download the validated Worker bundle
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: worker-validation
+          # The ladder publishes <artifact-name>-<run_attempt>; both sides run in
+          # this workflow run, so the attempt number is the same here.
+          name: worker-validation-${{ github.run_attempt }}
           path: terraform/build
 
       - name: Stage actual Worker for Terraform
