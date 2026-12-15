@@ -71,7 +71,7 @@
   },
   "release_notes": "CHANGELOG.md",
   "fuzzing": {
-    "toolkit_ref": "662fca939fe84f097ec885862abf5525b76873d6"
+    "toolkit_ref": "ce02fff623060ca402df0bef0e1f7dbc179b91ac"
   },
   "toolkit_revision": "662fca939fe84f097ec885862abf5525b76873d6",
   "release_concurrency": {
