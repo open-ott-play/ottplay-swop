@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts import release_control
+from scripts import release_control, version_state
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = "a" * 40
@@ -17,9 +17,7 @@ class WorkerReleaseNotesTests(unittest.TestCase):
     def test_current_notes_are_publishable_for_each_release_channel(self):
         raw = (ROOT / "CHANGELOG.md").read_bytes()
         policy = json.loads((ROOT / ".release-policy.json").read_text())
-        version = json.loads((ROOT / "package.json").read_text())[
-            "version"
-        ].split("-", 1)[0]
+        version = version_state.base_version(ROOT, policy)
         response = {
             "type": "file",
             "path": "CHANGELOG.md",
