@@ -43,7 +43,7 @@ jobs:
           path: .
       - name: Apply frozen release version inputs
         shell: bash
-        run: python3 scripts/version_plan.py sync --root . --plan .release-plan.json
+        run: python3 scripts/apply_release_plan.py --root . --plan .release-plan.json
       - name: Verify committed release version
         run: python3 scripts/check-release-version.py "$RELEASE_VERSION" "$RELEASE_CHANNEL"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
