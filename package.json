@@ -1,6 +1,6 @@
 {
   "name": "ottplay-swop",
-  "version": "0.1.6",
+  "version": "0.0.0-state",
   "private": true,
   "scripts": {
     "dev": "wrangler dev",
