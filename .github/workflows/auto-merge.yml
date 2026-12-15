@@ -20,7 +20,7 @@ concurrency:
 jobs:
   auto-merge:
     if: contains(fromJSON('["4alvit","californiantiramisu","dependabot[bot]","renovate[bot]"]'), github.event.pull_request.user.login)
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/auto-merge.yml@8a845706d8698e46fc3edc67cd7b8b2ce30f54de # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/auto-merge.yml@662fca939fe84f097ec885862abf5525b76873d6 # main
     with:
       native-auto-merge: true
       required-status-checks: CodeQL
