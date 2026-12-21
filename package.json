@@ -13,13 +13,13 @@
     "test": "python3 scripts/generate-wire-contracts.py --check && node tests/test-wire-contracts.cjs && vitest run"
   },
   "overrides": {
-    "sharp": "0.35.5",
-    "undici": "8.12.4"
+    "sharp": "0.35.6",
+    "undici": "8.14.1"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261028.1",
     "esbuild": "0.28.2",
-    "miniflare": "5.20260911.0-alpha",
+    "miniflare": "5.20261216.0",
     "typescript": "^7.0.2",
     "vitest": "^5.0.5",
     "wrangler": "^4.154.0"
