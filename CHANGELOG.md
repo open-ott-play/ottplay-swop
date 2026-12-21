@@ -1,6 +1,22 @@
 # Changelog
 
-## [0.1.6] - Unreleased
+## [0.1.7] - Unreleased
+
+### Changed
+
+- chore(deps): update application dependencies (#206)
+- chore(deps): update github actions and reusable workflows (#203)
+- ci: render the toolkit pin at e8b0536b (#205)
+
+### Upgrade
+
+TODO(release-owner)
+
+### Security
+
+TODO(release-owner)
+
+## [0.1.6] - 2026-12-20
 
 ### Changed
 
